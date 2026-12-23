@@ -226,6 +226,73 @@ When you're done, restart the nginx server.
 sudo systemctl restart nginx
 ```
 
+## Upgrading an existing server to 1.12.0 (station census)
+
+Version 1.12.0 adds the station census (see [Station census API](#station-census-api)).
+It needs a new table, `census`. Nothing else in the database changes, and the
+registry API keeps working as before. These steps assume the production setup
+above: code in `~/weereg-py`, a virtual environment in `~/weereg-py/venv`, and
+the `weereg` systemd service.
+
+1. Back up the database:
+
+    ```shell
+    mysqldump -u root -p weereg > ~/weereg-backup-$(date +%Y%m%d).sql
+    ```
+
+2. Get the new code and install it in the virtual environment:
+
+    ```shell
+    cd ~/weereg-py
+    git fetch
+    git checkout v1.12.0      # or the branch/commit that was reviewed
+    source ./venv/bin/activate
+    python3 -m pip install .
+    ```
+
+3. Create the census table. **Do not use `init-db` for this**, because it
+   drops the `stations` table. `init-census-db` creates the `census` table only
+   if it does not exist, and touches nothing else:
+
+    ```shell
+    python3 -m flask --app weereg init-census-db
+    ```
+
+    The database user needs the `CREATE` privilege, which the setup above grants.
+
+4. Restart the application server:
+
+    ```shell
+    sudo systemctl restart weereg
+    sudo systemctl status weereg
+    ```
+
+    No nginx change is needed: all of `/api/v2` is already forwarded.
+
+5. Check that it works. Statistics should return an empty object until the
+   first census arrives:
+
+    ```shell
+    curl -s https://weewx.com/api/v2/census/stats/weewx_info     # expect {}
+    curl -s https://weewx.com/api/v2/stats/weewx_info | head -c 200   # registry unchanged
+    ```
+
+    To test a post, send one with a made-up UUID, then remove it so it does
+    not show up in the statistics:
+
+    ```shell
+    curl -s -X POST -H 'Content-Type: application/json' \
+        -d '{"station_uuid": "00000000-0000-4000-8000-000000000000", "weewx_info": "test"}' \
+        https://weewx.com/api/v2/census                              # expect OK
+    mysql -u root -p -e "DELETE FROM weereg.census WHERE station_uuid='00000000-0000-4000-8000-000000000000'"
+    ```
+
+6. Watch the log for errors: `tail -f /var/log/weereg/weereg.log`.
+
+**Rolling back.** Check out the previous version, run `pip install .` again,
+and restart `weereg`. The `census` table can be left in place; the old code
+ignores it. To remove it as well: `DROP TABLE weereg.census;`.
+
 # V1 (Legacy) API
 
 ## Register a station 
