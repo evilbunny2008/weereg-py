@@ -53,6 +53,8 @@ These steps assume the weereg code will be in your home directory in
    ```shell
     # Create the database if necessary:
     python3 -m flask --app weereg init-db
+    # On an existing database, add only the census table (keeps existing data):
+    python3 -m flask --app weereg init-census-db
     ```
 
 ### Setting up a development environment
@@ -639,6 +641,72 @@ Connection: close
   ...
 }
 ```
+
+# Station census API
+
+Starting with WeeWX 5.7, the details about an installation (Python version,
+platform, and paths) are no longer sent to the station registry. They go to the
+census instead. The census is keyed by a random UUID that WeeWX stores in
+`weewx.conf`, not by the station URL. The client's IP address is not stored or
+logged, so census records cannot be matched to registry records.
+
+Census records are kept in their own table, `census`. Like `stations`, a new
+row is added for every post, giving a history. To create the table on an
+existing server, without touching the `stations` table, run:
+
+```shell
+python3 -m flask --app weereg init-census-db
+```
+
+## Send a census
+
+```
+POST /api/v2/census
+```
+
+**JSON input**
+
+| *Name*          | *Type* | *Description*                                                         |
+|:----------------|:-------|:----------------------------------------------------------------------|
+| `station_uuid`  | string | A UUID that identifies the installation. Required.                    |
+| `weewx_info`    | string | The WeeWX version. E.g., "5.7.0". Required.                           |
+| `python_info`   | string | The version of Python. E.g., "3.13.5". Optional.                      |
+| `platform_info` | string | As returned by `platform.platform`. Optional.                         |
+| `config_path`   | string | The path to the configuration file. Optional. Not exposed by the API. |
+| `entry_path`    | string | The path to `weewxd`. Optional. Not exposed by the API.               |
+
+Each optional field can be turned off by the user. A field that is left out is
+stored as NULL, meaning "not shared". Unknown fields are ignored.
+
+**Response codes**
+
+| *Status* | *Meaning*                                                     |
+|:---------|:--------------------------------------------------------------|
+| `200`    | Success. Message bodies with errors start with the word `FAIL`. |
+| `429`    | Posting too frequently                                        |
+
+**Example**
+
+```shell
+$ curl -i --silent -X POST -H 'Content-Type: application/json' \
+    -d '{"station_uuid": "680888cc-d15d-4123-9ac1-82272cc032ac", "weewx_info": "5.7.0", "python_info": "3.13.5"}' \
+    'http://localhost:5000/api/v2/census'
+HTTP/1.1 200 OK
+
+OK
+```
+
+## Get census statistics
+
+```
+GET /api/v2/census/stats/<info_type>
+```
+
+Works like [`GET /api/v2/stats/<info_type>`](#get-statistics), with the same
+`since`, `max_age` and `consolidate` parameters, and the same response format.
+`info_type` is one of `weewx_info`, `python_info`, `platform_info`, or
+`installer_info`. Installations that did not share a value are left out of that
+report, rather than counted as `N/A`.
 
 ## Duration notation
 

@@ -41,6 +41,25 @@ PUBLIC_STATION_COLUMNS = [
 # Columns of the SQL table 'stations'
 STATION_INFO = frozenset(DATABASE_COLUMNS)
 
+# Columns of the SQL table 'census'. It is keyed by station_uuid. It holds no IP address, so
+# that census records cannot be matched to registry records.
+CENSUS_COLUMNS = (
+    "station_uuid",
+    "weewx_info",
+    "python_info",
+    "platform_info",
+    "config_path",
+    "entry_path",
+    "last_seen",
+)
+
+# The tables that statistics can be calculated for, and the column that identifies a station
+# in each.
+STATS_TABLES = {
+    'stations': 'station_url',
+    'census': 'station_uuid',
+}
+
 
 def get_db():
     if 'db' not in g:
@@ -61,6 +80,20 @@ def close_db(e=None):
         db_conn.close()
 
 
+def _run_schema(db_conn, schema_name):
+    """Run each SQL statement in a schema file in package resources."""
+    with current_app.open_resource(schema_name) as fd:
+        contents = fd.read().decode('utf8')
+
+    # The schema can consist of several SQL statements. Split on the semicolon.
+    # Get rid of any resultant empty statements. Add the semicolon back in.
+    queries = ["%s;" % q.strip() for q in contents.split(';') if q.strip()]
+
+    with db_conn.cursor() as cursor:
+        for query in queries:
+            cursor.execute(query)
+
+
 def init_db():
     """Initialize the MySQL database."""
     print("This will drop the 'stations' table, then reinitialize it.")
@@ -73,19 +106,14 @@ def init_db():
             sys.exit("Nothing done")
 
     db_conn = get_db()
+    _run_schema(db_conn, 'stations_schema.sql')
+    # The census table is created only if it does not exist already.
+    _run_schema(db_conn, 'census_schema.sql')
 
-    # Read in the schema
-    with current_app.open_resource('stations_schema.sql') as fd:
-        contents = fd.read().decode('utf8')
 
-    # The schema can consist of several SQL statements. Split on the semicolon.
-    # Get rid of any resultant empty statements. Add the semicolon back in.
-    queries = ["%s;" % q.strip() for q in contents.split(';') if q.strip()]
-
-    # Now execute them one by one
-    with db_conn.cursor() as cursor:
-        for query in queries:
-            cursor.execute(query)
+def init_census_db():
+    """Create the census table if it does not exist. Existing data is not touched."""
+    _run_schema(get_db(), 'census_schema.sql')
 
 
 @click.command('init-db')
@@ -95,9 +123,17 @@ def init_db_command():
     click.echo('Initialized the database.')
 
 
+@click.command('init-census-db')
+def init_census_db_command():
+    """Create the census table, if it does not exist. Does not touch existing data."""
+    init_census_db()
+    click.echo('Census table is ready.')
+
+
 def init_app(app):
     app.teardown_appcontext(close_db)
     app.cli.add_command(init_db_command)
+    app.cli.add_command(init_census_db_command)
 
 
 def insert_into_stations(station_info):
@@ -141,6 +177,33 @@ def get_last_seen(station_url):
         return last_seen
 
 
+def insert_into_census(census_info):
+    """Insert a census record into the database.
+
+    Args:
+        census_info (dict): Keys are columns of the census table. Missing optional columns
+            are stored as NULL.
+    """
+    values = [census_info.get(col) for col in CENSUS_COLUMNS]
+    placeholders = ", ".join(["%s"] * len(CENSUS_COLUMNS))
+    sql_stmt = (f'INSERT INTO weereg.census ({", ".join(CENSUS_COLUMNS)}) '
+                f'VALUES ({placeholders});')
+    db_conn = db.get_db()
+    with db_conn.cursor() as cursor:
+        cursor.execute(sql_stmt, values)
+    return True
+
+
+def get_census_last_seen(station_uuid):
+    """Return the last time an installation sent a census, or None if it never has."""
+    db_conn = db.get_db()
+    with db_conn.cursor() as cursor:
+        cursor.execute('SELECT MAX(last_seen) FROM weereg.census WHERE station_uuid=%s',
+                       (station_uuid,))
+        result = cursor.fetchone()
+        return result[0] if result else None
+
+
 # Prepare for the inner join:
 t_list = ["t.%s" % col for col in PUBLIC_STATION_COLUMNS]
 # Form it:
@@ -177,12 +240,14 @@ def gen_stations_since(since=0, limit=None):
             yield d
 
 
-def get_stats(info_type, start_time=None, batch_size=7):
+def get_stats(info_type, start_time=None, batch_size=7, table='stations'):
     """Get statistics for a particular type of information
     Args:
         info_type (str): Generall, something like 'python_info', or 'weewx_info'
         start_time (float|None): Earliest time to use. Default is use all time.
         batch_size (int): Chunk size to search for stations. Default is 7.
+        table (str): 'stations' for the registry, or 'census' for the census. In the
+            census, records that did not share info_type are left out, not counted as N/A.
 
     Returns:
         dict: Key is the information value (e.g., "3.8.1"). Value is a list
@@ -191,26 +256,42 @@ def get_stats(info_type, start_time=None, batch_size=7):
             time [ [time1, time2, ...], [count1, count2, ...] ]
 
     """
+    key = STATS_TABLES[table]
     db_conn = db.get_db()
     with db_conn.cursor() as cursor:
         # Get the last date in the dataset
-        cursor.execute("SELECT MAX(last_seen) FROM weereg.stations")
+        cursor.execute(f"SELECT MAX(last_seen) FROM weereg.{table}")
         max_timestamp = cursor.fetchone()[0]
+        if max_timestamp is None:
+            # No data yet
+            return dict()
         # Use UTC for calculating the last date
         last_date = datetime.datetime.fromtimestamp(max_timestamp,
                                                     tz=datetime.timezone.utc).date()
 
         # Map installer_info to a CASE statement
         if info_type == 'installer_info':
-            info_type_sql = "CASE WHEN config_path LIKE '/etc/%%' THEN 'package' ELSE 'other' END"
+            if table == 'census':
+                # A census that did not share config_path says nothing about the installer.
+                info_type_sql = ("CASE WHEN config_path IS NULL THEN NULL "
+                                 "WHEN config_path LIKE '/etc/%%' THEN 'package' "
+                                 "ELSE 'other' END")
+            else:
+                info_type_sql = ("CASE WHEN config_path LIKE '/etc/%%' THEN 'package' "
+                                 "ELSE 'other' END")
         else:
             info_type_sql = info_type
+        # In the census, a missing value means "not shared". Leave those out.
+        where_clause = f"WHERE {info_type_sql} IS NOT NULL" if table == 'census' else ""
 
         interp_dict = {
             'info_type': info_type_sql,
             'stop_date': last_date,
             'batch_size': batch_size,
             'start_clause': f"WHERE last_seen >= {start_time}" if start_time else "",
+            'table': table,
+            'key': key,
+            'where_clause': where_clause,
         }
 
         sql = """
@@ -218,18 +299,19 @@ def get_stats(info_type, start_time=None, batch_size=7):
                CAST(UNIX_TIMESTAMP(DATE_ADD('%(stop_date)s', INTERVAL - %(batch_size)s * batch + 1 DAY)) AS UNSIGNED),
                %(info_type)s,
                COUNT(*)
-        FROM weereg.stations t
+        FROM weereg.%(table)s t
         INNER JOIN (
-            SELECT station_url,
+            SELECT %(key)s,
                    TRUNCATE((DATEDIFF('%(stop_date)s',
                                       FROM_UNIXTIME(last_seen)))/ %(batch_size)s, 0) as batch,
                    MAX(last_seen) as MaxSeen
-            FROM weereg.stations
+            FROM weereg.%(table)s
             %(start_clause)s
-            GROUP BY batch, station_url
+            GROUP BY batch, %(key)s
         ) last_stns
-        ON t.station_url = last_stns.station_url
+        ON t.%(key)s = last_stns.%(key)s
         AND t.last_seen = last_stns.MaxSeen
+        %(where_clause)s
         GROUP BY last_stns.batch, %(info_type)s
         ORDER BY %(info_type)s, last_stns.batch DESC;
         """ % interp_dict

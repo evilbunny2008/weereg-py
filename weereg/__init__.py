@@ -7,7 +7,7 @@
 
 See README.md for how to set up and use.
 """
-__version__ = "1.10.1"
+__version__ = "1.12.0"
 
 import logging.config
 import os.path
@@ -16,6 +16,7 @@ import signal
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 
 import pymysql.err
@@ -27,6 +28,14 @@ from . import db
 # The minimum keys needed for the station map:
 STATION_MAP_MINIMUM = {'description', 'last_seen', 'latitude', 'longitude',
                        'station_model', 'station_type', 'station_url', 'weewx_info'}
+
+
+# Census fields that a client may leave out, and the maximum length stored for each.
+CENSUS_OPTIONAL = {'python_info': 64, 'platform_info': 128,
+                   'config_path': 255, 'entry_path': 255}
+
+# Statistics that can be calculated from the census.
+CENSUS_STATS = {'weewx_info', 'python_info', 'platform_info', 'installer_info'}
 
 
 @dataclass
@@ -154,6 +163,43 @@ def create_app(test_config=None):
         # or fails.
         thread.start()
 
+    @app.post('/api/v2/census', strict_slashes=False)
+    def add_census():
+        """Add a census record. The installation is identified by station_uuid."""
+        census_info = request.get_json(silent=True)
+        if not isinstance(census_info, dict):
+            return "FAIL. Body must be a JSON object", 200
+        try:
+            census_info = check_census(app, census_info)
+        except RejectStation as eject:
+            return eject.reason, eject.code
+
+        try:
+            db.insert_into_census(census_info)
+        except pymysql.err.DatabaseError as e:
+            app.logger.error(e)
+            return "Internal error", 500
+
+        # Do not log the client's address: the census must not be linkable to the registry.
+        app.logger.info(f"Received census from {census_info['station_uuid']}; "
+                        f"version {census_info['weewx_info']}")
+        return "OK"
+
+    @app.get('/api/v2/census/stats/<info_type>')
+    def get_census_stats(info_type: str):
+        """Get usage statistics from the census"""
+        if info_type not in CENSUS_STATS:
+            return "Invalid info type", 400
+        try:
+            since = _get_since(request.args)
+        except ValueError as e:
+            return str(e) or "Badly formed request", 400
+
+        results = db.get_stats(info_type, start_time=since, table='census')
+        if 'consolidate' in request.args:
+            results = consolidate(info_type, results)
+        return results
+
     @app.get('/api/v2/stations', strict_slashes=False)
     def get_stations():
         """Get all recent stations. """
@@ -229,6 +275,85 @@ def create_app(test_config=None):
     db.init_app(app)
 
     return app
+
+
+def _get_since(args):
+    """Work out the start time from the 'since' or 'max_age' request arguments.
+
+    Returns:
+        int|None: The start time, or None to use all of time.
+
+    Raises:
+        ValueError: If both are given, or a value is badly formed.
+    """
+    if 'since' in args and 'max_age' in args:
+        raise ValueError("Specify 'max_age' or 'since', but not both")
+    if 'since' in args:
+        return int(args['since'])
+    if 'max_age' in args:
+        return duration(args.get('max_age'))
+    return None
+
+
+def check_census(app, census_info):
+    """Check and clean a census record from a client.
+
+    Args:
+        app (Flask): A flask application object
+        census_info (dict): The census record, as sent by the client.
+
+    Returns:
+        dict: The record to be stored. It holds only known columns. Optional fields that
+            were not sent are absent.
+
+    Raises:
+        RejectStation: If the record fails any validations.
+    """
+    # The UUID is the key. It must be present and valid. Store it in canonical form.
+    try:
+        station_uuid = str(uuid.UUID(str(census_info['station_uuid'])))
+    except KeyError:
+        raise RejectStation("FAIL. Missing parameter station_uuid", 200)
+    except ValueError:
+        app.logger.info("Invalid station_uuid in census")
+        raise RejectStation("FAIL. Invalid station_uuid", 200)
+
+    weewx_info = census_info.get('weewx_info')
+    if not isinstance(weewx_info, str) or not _clean(weewx_info):
+        raise RejectStation("FAIL. Missing parameter weewx_info", 200)
+
+    record = {
+        'station_uuid': station_uuid,
+        'weewx_info': _clean(weewx_info)[:64],
+        'last_seen': int(time.time() + 0.5),
+    }
+    for field, max_len in CENSUS_OPTIONAL.items():
+        value = census_info.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise RejectStation(f"FAIL. {field} must be a string", 200)
+        value = _clean(value)
+        if field in ('config_path', 'entry_path') and value:
+            value = os.path.normpath(value)
+        if value:
+            record[field] = value[:max_len]
+
+    # Cannot post too frequently
+    last_post = db.get_census_last_seen(station_uuid)
+    if last_post:
+        how_long = record['last_seen'] - last_post
+        if how_long < current_app.config.get("WEEREG_MIN_DELAY", 23 * 3600):
+            app.logger.info(f"Census {station_uuid} is posting too frequently "
+                            f"({how_long / 3600:.1f}h)")
+            raise RejectStation("FAIL. Posting too frequently", 429)
+
+    return record
+
+
+def _clean(value):
+    """Strip whitespace and control characters."""
+    return ''.join(c for c in value if c.isprintable()).strip()
 
 
 def sanitize_station(station_info, logger):

@@ -1,5 +1,16 @@
 weereg change history
 --------------------
+### 1.12.0 dd-MMM-2026
+
+Add a station census for WeeWX 5.7 and later: `POST /api/v2/census` and
+`GET /api/v2/census/stats/<info_type>`. Census records are keyed by a UUID,
+are stored in a new table `census` without the client's IP address, and may
+leave out any detail except the WeeWX version. Run `flask --app weereg
+init-census-db` to create the table on an existing server.
+
+The registry still accepts `python_info`, `platform_info`, `config_path` and
+`entry_path` from older clients.
+
 ### 1.11.0 29-Jun-2026
 
 Extend RESTful API to offer a measure of "churn."
