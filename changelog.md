@@ -9,7 +9,11 @@ leave out any detail except the WeeWX version. Run `flask --app weereg
 init-census-db` to create the table on an existing server.
 
 The registry still accepts `python_info`, `platform_info`, `config_path` and
-`entry_path` from older clients.
+`entry_path` from older clients, but stores them in the census table, keyed
+by a UUID derived from `station_url`. `flask --app weereg migrate-census`
+copies the details already in `stations` into the census table. Registry
+statistics for `python_info`, `platform_info` and `installer_info` now come
+from the census table.
 
 ### 1.11.0 29-Jun-2026
 

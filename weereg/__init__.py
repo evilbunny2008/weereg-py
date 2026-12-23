@@ -105,6 +105,11 @@ def create_app(test_config=None):
         except RejectStation as eject:
             return eject.reason, eject.code
 
+        # Older clients (WeeWX 5.6 and earlier) send installation details with the
+        # registration. Store those in the census table, not in 'stations'.
+        details = {key: station_info.pop(key) for key in db.INSTALL_FIELDS
+                   if key in station_info}
+
         try:
             db.insert_into_stations(station_info)
         except pymysql.err.DatabaseError as e:
@@ -115,12 +120,38 @@ def create_app(test_config=None):
                         f"version {station_info.get('weewx_info', 'N/A')}; "
                         f"({station_info['last_addr']})")
 
+        if details:
+            _redirect_to_census(station_info, details)
+
         # If the staton has never been seen before, do a screen capture.
         if not last_seen:
             _capture_station(station_info['station_url'],
                              app.config.get('SCREEN_CAPTURE_TIMEOUT'))
 
         return "OK"
+
+    def _redirect_to_census(station_info, details):
+        """Store the installation details from an older client in the census table.
+        A failure here is logged, but does not fail the registration."""
+        record = {
+            'station_uuid': db.legacy_uuid(station_info['station_url']),
+            'weewx_info': _clean(str(station_info.get('weewx_info') or 'N/A'))[:64],
+            'last_seen': station_info['last_seen'],
+            'source': 'registry',
+        }
+        try:
+            record.update(_clean_details(details))
+        except RejectStation as e:
+            app.logger.info(f"Station {station_info['station_url']}: details not stored: "
+                            f"{e.reason}")
+            return
+        if not any(field in record for field in db.INSTALL_FIELDS):
+            return
+        try:
+            db.insert_into_census(record)
+        except pymysql.err.DatabaseError as e:
+            app.logger.error(f"Could not store details for {station_info['station_url']} "
+                             f"in census: {e}")
 
     def _capture_station(station_url, timeout=None):
         """Kick off the screenshot capture process in a separate thread.
@@ -245,7 +276,10 @@ def create_app(test_config=None):
         except ValueError:
             return "Badly formed request", 400
 
-        results = db.get_stats(info_type, start_time=since)
+        # Installation details are kept in the census table, which also holds what older
+        # clients sent to the registry.
+        table = 'census' if info_type in db.CENSUS_STATS_TYPES else 'stations'
+        results = db.get_stats(info_type, start_time=since, table=table)
 
         # If requested, consolidate the results.
         if 'consolidate' in request.args:
@@ -326,18 +360,9 @@ def check_census(app, census_info):
         'station_uuid': station_uuid,
         'weewx_info': _clean(weewx_info)[:64],
         'last_seen': int(time.time() + 0.5),
+        'source': 'census',
     }
-    for field, max_len in CENSUS_OPTIONAL.items():
-        value = census_info.get(field)
-        if value is None:
-            continue
-        if not isinstance(value, str):
-            raise RejectStation(f"FAIL. {field} must be a string", 200)
-        value = _clean(value)
-        if field in ('config_path', 'entry_path') and value:
-            value = os.path.normpath(value)
-        if value:
-            record[field] = value[:max_len]
+    record.update(_clean_details(census_info))
 
     # Cannot post too frequently
     last_post = db.get_census_last_seen(station_uuid)
@@ -349,6 +374,28 @@ def check_census(app, census_info):
             raise RejectStation("FAIL. Posting too frequently", 429)
 
     return record
+
+
+def _clean_details(info):
+    """Return the installation details in info, cleaned and trimmed. Missing or empty
+    values are left out.
+
+    Raises:
+        RejectStation: If a detail is not a string.
+    """
+    details = {}
+    for field, max_len in CENSUS_OPTIONAL.items():
+        value = info.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise RejectStation(f"FAIL. {field} must be a string", 200)
+        value = _clean(value)
+        if field in ('config_path', 'entry_path') and value:
+            value = os.path.normpath(value)
+        if value:
+            details[field] = value[:max_len]
+    return details
 
 
 def _clean(value):

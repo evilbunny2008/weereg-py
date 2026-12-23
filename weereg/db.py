@@ -1,8 +1,11 @@
 import datetime
+import hashlib
 import sys
+import uuid
 
 import click
 import pymysql
+import pymysql.cursors
 from flask import current_app, g
 
 from . import db
@@ -51,7 +54,26 @@ CENSUS_COLUMNS = (
     "config_path",
     "entry_path",
     "last_seen",
+    "source",
 )
+
+# Installation details. Older clients send these to the registry. They are stored in the
+# census table instead of in 'stations'.
+INSTALL_FIELDS = ("python_info", "platform_info", "config_path", "entry_path")
+
+# Registry statistics that are now served from the census table.
+CENSUS_STATS_TYPES = frozenset({"python_info", "platform_info", "installer_info"})
+
+
+def legacy_uuid(station_url):
+    """Return the census key for a station that has no UUID of its own (WeeWX 5.6 and
+    earlier). It is derived from station_url, so it is the same every time for a station.
+
+    Unlike a real census UUID, it can be traced back to station_url. That exposes nothing
+    new: the registry has always stored these details together with station_url.
+    """
+    digest = hashlib.md5(f"weereg-legacy:{station_url}".encode('utf-8')).hexdigest()
+    return str(uuid.UUID(digest))
 
 # The tables that statistics can be calculated for, and the column that identifies a station
 # in each.
@@ -111,6 +133,60 @@ def init_db():
     _run_schema(db_conn, 'census_schema.sql')
 
 
+def migrate_history(batch_size=5000):
+    """Copy the installation details in the 'stations' table into the 'census' table.
+
+    Each row of 'stations' that has any detail becomes a census row with source 'history',
+    keyed by legacy_uuid(station_url). Rows copied by an earlier run are replaced, so this
+    can be run more than once. The 'stations' table is not changed.
+
+    Returns:
+        int: The number of rows copied.
+    """
+    db_conn = get_db()
+    with db_conn.cursor() as cursor:
+        cursor.execute("DELETE FROM weereg.census WHERE source = 'history'")
+
+    any_detail = " OR ".join(f"{col} IS NOT NULL" for col in INSTALL_FIELDS)
+    select = (f"SELECT station_url, weewx_info, {', '.join(INSTALL_FIELDS)}, last_seen "
+              f"FROM weereg.stations WHERE {any_detail}")
+    placeholders = ", ".join(["%s"] * len(CENSUS_COLUMNS))
+    insert = (f'INSERT INTO weereg.census ({", ".join(CENSUS_COLUMNS)}) '
+              f'VALUES ({placeholders})')
+
+    # Read with an unbuffered cursor, so the whole table is not held in memory.
+    read_conn = pymysql.connect(host=current_app.config['WEEREG_MYSQL_HOST'],
+                                port=current_app.config['WEEREG_MYSQL_PORT'],
+                                user=current_app.config['WEEREG_MYSQL_USER'],
+                                passwd=current_app.config['WEEREG_MYSQL_PASSWORD'],
+                                db=current_app.config['WEEREG_MYSQL_DATABASE'],
+                                cursorclass=pymysql.cursors.SSCursor,
+                                init_command='SET time_zone = "+00:00"')
+    count = 0
+    try:
+        with read_conn.cursor() as reader, db_conn.cursor() as writer:
+            reader.execute(select)
+            while True:
+                rows = reader.fetchmany(batch_size)
+                if not rows:
+                    break
+                values = []
+                for row in rows:
+                    station_url, weewx_info = row[0], row[1]
+                    details = dict(zip(INSTALL_FIELDS, row[2:2 + len(INSTALL_FIELDS)]))
+                    record = dict(details,
+                                  station_uuid=legacy_uuid(station_url),
+                                  weewx_info=weewx_info or 'N/A',
+                                  last_seen=row[-1],
+                                  source='history')
+                    values.append([record.get(col) for col in CENSUS_COLUMNS])
+                writer.executemany(insert, values)
+                count += len(values)
+    finally:
+        read_conn.close()
+    return count
+
+
 def init_census_db():
     """Create the census table if it does not exist. Existing data is not touched."""
     _run_schema(get_db(), 'census_schema.sql')
@@ -130,10 +206,18 @@ def init_census_db_command():
     click.echo('Census table is ready.')
 
 
+@click.command('migrate-census')
+def migrate_census_command():
+    """Copy installation details from the stations table into the census table."""
+    count = migrate_history()
+    click.echo(f'Copied {count} rows into the census table.')
+
+
 def init_app(app):
     app.teardown_appcontext(close_db)
     app.cli.add_command(init_db_command)
     app.cli.add_command(init_census_db_command)
+    app.cli.add_command(migrate_census_command)
 
 
 def insert_into_stations(station_info):

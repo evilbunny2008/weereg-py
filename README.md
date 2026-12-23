@@ -267,14 +267,25 @@ the `weereg` systemd service.
     sudo systemctl status weereg
     ```
 
-    No nginx change is needed: all of `/api/v2` is already forwarded.
+    No nginx change is needed: all of `/api/v2` is already forwarded. From now
+    on, details sent by older clients go into `census`.
 
-5. Check that it works. Statistics should return an empty object until the
-   first census arrives:
+5. Copy the details already in `stations` into `census`. Do this **after**
+   the restart: until then the old code is still writing details into
+   `stations`, and they would be missed. It reads the whole `stations` table,
+   so it may take a while:
 
     ```shell
-    curl -s https://weewx.com/api/v2/census/stats/weewx_info     # expect {}
-    curl -s https://weewx.com/api/v2/stats/weewx_info | head -c 200   # registry unchanged
+    python3 -m flask --app weereg migrate-census
+    ```
+
+6. Check that it works. After the migration, census statistics show the full
+   history, and the registry's Python statistics give the same answer:
+
+    ```shell
+    curl -s https://weewx.com/api/v2/census/stats/python_info | head -c 200
+    curl -s https://weewx.com/api/v2/stats/python_info | head -c 200    # same
+    curl -s https://weewx.com/api/v2/stats/station_type | head -c 200   # registry unchanged
     ```
 
     To test a post, send one with a made-up UUID, then remove it so it does
@@ -287,11 +298,14 @@ the `weereg` systemd service.
     mysql -u root -p -e "DELETE FROM weereg.census WHERE station_uuid='00000000-0000-4000-8000-000000000000'"
     ```
 
-6. Watch the log for errors: `tail -f /var/log/weereg/weereg.log`.
+7. Watch the log for errors: `tail -f /var/log/weereg/weereg.log`.
 
 **Rolling back.** Check out the previous version, run `pip install .` again,
-and restart `weereg`. The `census` table can be left in place; the old code
-ignores it. To remove it as well: `DROP TABLE weereg.census;`.
+and restart `weereg`. The old code ignores the `census` table, so it can be
+left in place, or removed with `DROP TABLE weereg.census;`. Registrations from
+older clients received while the new code ran are in `stations` without their
+details. Those details are in `census` (`source = 'registry'`); copy them back
+first if they are needed in `stations`.
 
 # V1 (Legacy) API
 
@@ -724,6 +738,40 @@ existing server, without touching the `stations` table, run:
 ```shell
 python3 -m flask --app weereg init-census-db
 ```
+
+### Older clients
+
+WeeWX 5.6 and earlier have no UUID, and send the installation details with
+their registration (`POST /api/v2/stations` or `GET /api/v1/stations`). The
+registry still accepts them, but stores the details in the `census` table, not
+in `stations`. The census key for such a station is derived from its
+`station_url` (see `db.legacy_uuid()`), so it is the same every time. Unlike a
+real census UUID, it can be traced back to the station URL; that exposes
+nothing new, because the registry has always held these details together with
+the URL.
+
+The `source` column says where each census row came from:
+
+| `source`   | Meaning                                                               |
+|:-----------|:----------------------------------------------------------------------|
+| `census`   | Posted to `/api/v2/census` by WeeWX 5.7 or later. Random UUID.        |
+| `registry` | Sent to the registry by an older WeeWX, and stored here instead.      |
+| `history`  | Copied from the `stations` table by `flask --app weereg migrate-census`. |
+
+To give the census the full history, copy the details already in `stations`:
+
+```shell
+python3 -m flask --app weereg migrate-census
+```
+
+It replaces any rows that an earlier run copied, so it is safe to run again.
+The `stations` table is not changed.
+
+As a result, `GET /api/v2/stats/python_info`, `platform_info` and
+`installer_info` are now served from the census table, and give the same
+answer as `GET /api/v2/census/stats/<info_type>`. A station that upgrades to
+5.7 gets a new, random UUID, so it may be counted twice in the one week in
+which it upgrades.
 
 ## Send a census
 
